@@ -1,0 +1,9 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/secondbrain
+    username: secondbrain
+    password: secondbrain
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration

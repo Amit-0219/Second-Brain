@@ -1,0 +1,24 @@
+# Java
+target/
+*.class
+
+# Maven
+.mvn/
+!.mvn/wrapper/maven-wrapper.jar
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+
+# Logs
+*.log
+
+# Backups (important)
+backups/
+
+# Docker volumes (never commit)
+data/
+
