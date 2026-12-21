@@ -27,7 +27,7 @@ The root entity representing a piece of knowledge.
 | `id` | UUID | PK | Unique knowledge item identifier |
 | `type` | VARCHAR(20) | NOT NULL | Item type, e.g. NOTE, DOCUMENT, DECISION |
 | `status` | VARCHAR(20) | NOT NULL | Lifecycle status |
-| `created_at` | TIMESTAMP | NOT NULL | Time the knowledge item was created |
+| `created_at` | TIMESTAMPTZ | NOT NULL | Time the knowledge item was created |
 | `created_by` | VARCHAR | | Creator/source identifier |
 
 `knowledge_item` contains information common to all knowledge types. Type-specific information is stored in separate tables and references `knowledge_item.id`.
@@ -45,7 +45,7 @@ Stores the actual versioned content of a knowledge item.
 | `version_number` | INT | NOT NULL | Version sequence |
 | `content` | TEXT | NOT NULL | Content for this version |
 | `content_hash` | VARCHAR | NOT NULL | Hash used for content/change detection |
-| `created_at` | TIMESTAMP | NOT NULL | Time this version was created |
+| `created_at` | TIMESTAMPTZ | NOT NULL | Time this version was created |
 
 Unique constraint:
 
@@ -69,24 +69,18 @@ knowledge_version
 
 `knowledge_item.created_at` represents creation of the overall item, while `knowledge_version.created_at` represents creation of a specific version.
 
-## 4. Note Metadata
+## 4. Note Version Metadata
 
-### `note_metadata`
+### `note_version_metadata`
 
-Stores information specific to notes.
+Each note version pairs its content with the title at the time of the edit. A change to either field creates a new version. An unchanged update creates no version, audit entry or outbox event.
 
 | Column | Type | Constraints | Purpose |
 |---|---|---|---|
-| `knowledge_item_id` | UUID | PK, FK | Parent knowledge item |
-| `title` | VARCHAR | NOT NULL | Note title |
+| `knowledge_version_id` | UUID | PK, FK | Parent knowledge version |
+| `title` | VARCHAR | NOT NULL | Title for this version |
 
-Relationship:
-
-```text
-knowledge_item 1 ─── 0..1 note_metadata
-```
-
-The shared primary key and foreign key allow at most one `note_metadata` row per knowledge item. They neither require a metadata row for every note nor check that the referenced item has type `NOTE`.
+The shared key permits at most one title per version. The API inserts both rows in the same transaction. V5 replaces `note_metadata` only when there are no existing notes or titles.
 
 ## 5. Documents
 
@@ -229,7 +223,7 @@ Records changes to entities for traceability.
 | `action` | VARCHAR | NOT NULL | Action performed |
 | `before_state` | JSONB | | State before change |
 | `after_state` | JSONB | | State after change |
-| `created_at` | TIMESTAMP | NOT NULL | Time of audit event |
+| `created_at` | TIMESTAMPTZ | NOT NULL | Time of audit event |
 
 `entity_id` is intentionally not a database foreign key because the audit log can record changes to different entity types.
 
@@ -245,7 +239,7 @@ Stores events that must be published asynchronously.
 | `event_type` | VARCHAR | NOT NULL | Event type |
 | `payload` | JSONB | NOT NULL | Event payload |
 | `status` | VARCHAR | NOT NULL | Publishing/processing status |
-| `created_at` | TIMESTAMP | NOT NULL | Event creation time |
+| `created_at` | TIMESTAMPTZ | NOT NULL | Event creation time |
 
 The outbox avoids the database/event dual-write problem.
 
@@ -273,14 +267,13 @@ to efficiently locate pending events in creation order.
 
 ## 12. Referential Integrity
 
-Type-specific tables use `knowledge_item_id` as a foreign key.
+Document and decision metadata reference the item. Note titles reference the version.
 
 In the following tables, `knowledge_item_id` is also the primary key. Each table permits zero or one row per item. Any requirement for metadata to exist or match the item type is a domain rule beyond these constraints.
 
 ```text
 knowledge_item
       │
-      ├── note_metadata
       ├── document_metadata
       ├── document_text
       ├── decision_metadata
@@ -312,9 +305,6 @@ CREATE INDEX idx_knowledge_item_type_status
 CREATE INDEX idx_knowledge_version_latest
     ON knowledge_version (knowledge_item_id, version_number DESC);
 
-CREATE INDEX idx_tag_name
-    ON tag (name);
-
 CREATE INDEX idx_knowledge_tag_tag
     ON knowledge_tag (tag_id);
 
@@ -337,7 +327,7 @@ Each branch represents a foreign key from the child table to its parent. The ran
 ```text
 knowledge_item
     ├── knowledge_version      (0..*)
-    ├── note_metadata          (0..1)
+    │   └── note_version_metadata (0..1)
     ├── document_metadata      (0..1)
     ├── document_text          (0..1)
     ├── decision_metadata      (0..1)
@@ -352,14 +342,15 @@ tag
 
 `knowledge_tag` appears under both parents because each assignment references one item and one tag.
 
-Two tables have no foreign keys to `knowledge_item`:
+The following tables are independent of the foreign-key tree.
 
+- `idempotency_record` stores the original response and request hash by operation and key.
 - `audit_log` identifies the affected entity through `entity_type` and `entity_id`.
 - `outbox_event` stores an event type and payload without a direct reference constraint.
 
 ## 15. Design Philosophy
 
-The V1 schema follows these principles:
+The schema follows these principles:
 
 1. **Stable identity** — `knowledge_item` represents the identity of a knowledge object.
 2. **Versioned content** — changes to content create new `knowledge_version` records.
@@ -372,13 +363,13 @@ The V1 schema follows these principles:
 9. **Explicit database behavior** — PostgreSQL features such as JSONB, GIN indexes, UUIDs, and full-text search are used intentionally.
 10. **AI-ready foundation** — the schema leaves room for future embeddings, semantic search, RAG, and local LLM processing without making AI concerns part of the core V1 model.
 
-## 16. V1 Tables
+## 16. Tables after V5
 
 Application tables:
 
 1. `knowledge_item`
 2. `knowledge_version`
-3. `note_metadata`
+3. `note_version_metadata`
 4. `document_metadata`
 5. `document_text`
 6. `decision_metadata`
@@ -389,6 +380,7 @@ Application tables:
 11. `knowledge_search`
 12. `audit_log`
 13. `outbox_event`
+14. `idempotency_record`
 
 Flyway also creates:
 

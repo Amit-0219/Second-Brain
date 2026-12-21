@@ -16,12 +16,10 @@ CREATE TABLE knowledge_item (
 
 CREATE TABLE knowledge_version (
                                    id UUID PRIMARY KEY,
-                                   knowledge_item_id UUID NOT NULL
-                                       REFERENCES knowledge_item(id)
-                                           ON DELETE CASCADE,
+                                   knowledge_item_id UUID NOT NULL REFERENCES knowledge_item(id),
                                    version_number INT NOT NULL,
                                    content TEXT NOT NULL,
-                                   content_hash VARCHAR NOT NULL,
+                                   content_hash VARCHAR,
                                    created_at TIMESTAMP NOT NULL,
                                    UNIQUE (knowledge_item_id, version_number)
 );
@@ -31,9 +29,7 @@ CREATE TABLE knowledge_version (
 -- =========================
 
 CREATE TABLE note_metadata (
-                               knowledge_item_id UUID PRIMARY KEY
-                                   REFERENCES knowledge_item(id)
-                                       ON DELETE CASCADE,
+                               knowledge_item_id UUID PRIMARY KEY REFERENCES knowledge_item(id),
                                title VARCHAR NOT NULL
 );
 
@@ -42,18 +38,14 @@ CREATE TABLE note_metadata (
 -- =========================
 
 CREATE TABLE document_metadata (
-                                   knowledge_item_id UUID PRIMARY KEY
-                                       REFERENCES knowledge_item(id)
-                                           ON DELETE CASCADE,
+                                   knowledge_item_id UUID PRIMARY KEY REFERENCES knowledge_item(id),
                                    filename VARCHAR NOT NULL,
                                    mime_type VARCHAR NOT NULL,
                                    storage_path VARCHAR NOT NULL
 );
 
 CREATE TABLE document_text (
-                               knowledge_item_id UUID PRIMARY KEY
-                                   REFERENCES knowledge_item(id)
-                                       ON DELETE CASCADE,
+                               knowledge_item_id UUID PRIMARY KEY REFERENCES knowledge_item(id),
                                extracted_text TEXT
 );
 
@@ -62,19 +54,16 @@ CREATE TABLE document_text (
 -- =========================
 
 CREATE TABLE decision_metadata (
-                                   knowledge_item_id UUID PRIMARY KEY
-                                       REFERENCES knowledge_item(id)
-                                           ON DELETE CASCADE,
+                                   knowledge_item_id UUID PRIMARY KEY REFERENCES knowledge_item(id),
                                    problem_statement TEXT NOT NULL,
                                    chosen_option TEXT NOT NULL,
-                                   rationale_text TEXT
+                                   rationale_text TEXT,
+                                   created_at TIMESTAMP NOT NULL
 );
 
 CREATE TABLE decision_options (
                                   id UUID PRIMARY KEY,
-                                  knowledge_item_id UUID NOT NULL
-                                      REFERENCES knowledge_item(id)
-                                          ON DELETE CASCADE,
+                                  knowledge_item_id UUID NOT NULL REFERENCES knowledge_item(id),
                                   option_text TEXT NOT NULL
 );
 
@@ -88,12 +77,8 @@ CREATE TABLE tag (
 );
 
 CREATE TABLE knowledge_tag (
-                               knowledge_item_id UUID NOT NULL
-                                   REFERENCES knowledge_item(id)
-                                       ON DELETE CASCADE,
-                               tag_id UUID NOT NULL
-                                   REFERENCES tag(id)
-                                       ON DELETE CASCADE,
+                               knowledge_item_id UUID REFERENCES knowledge_item(id),
+                               tag_id UUID REFERENCES tag(id),
                                PRIMARY KEY (knowledge_item_id, tag_id)
 );
 
@@ -102,10 +87,8 @@ CREATE TABLE knowledge_tag (
 -- =========================
 
 CREATE TABLE knowledge_attributes (
-                                      knowledge_item_id UUID PRIMARY KEY
-                                          REFERENCES knowledge_item(id)
-                                              ON DELETE CASCADE,
-                                      attributes JSONB NOT NULL DEFAULT '{}'::jsonb
+                                      knowledge_item_id UUID PRIMARY KEY REFERENCES knowledge_item(id),
+                                      attributes JSONB
 );
 
 -- =========================
@@ -113,9 +96,7 @@ CREATE TABLE knowledge_attributes (
 -- =========================
 
 CREATE TABLE knowledge_search (
-                                  knowledge_item_id UUID PRIMARY KEY
-                                      REFERENCES knowledge_item(id)
-                                          ON DELETE CASCADE,
+                                  knowledge_item_id UUID PRIMARY KEY REFERENCES knowledge_item(id),
                                   search_vector TSVECTOR NOT NULL
 );
 
@@ -145,9 +126,6 @@ CREATE TABLE outbox_event (
                               created_at TIMESTAMP NOT NULL
 );
 
--- =========================
--- INDEXES
--- =========================
 
 CREATE INDEX idx_knowledge_item_type_status
     ON knowledge_item (type, status);
@@ -155,8 +133,10 @@ CREATE INDEX idx_knowledge_item_type_status
 CREATE INDEX idx_knowledge_version_latest
     ON knowledge_version (knowledge_item_id, version_number DESC);
 
-CREATE INDEX idx_tag_name
-    ON tag (name);
+CREATE INDEX idx_tag_name ON tag (name);
+
+CREATE INDEX idx_knowledge_tag_item
+    ON knowledge_tag (knowledge_item_id);
 
 CREATE INDEX idx_knowledge_tag_tag
     ON knowledge_tag (tag_id);
@@ -166,6 +146,3 @@ CREATE INDEX idx_knowledge_attributes_gin
 
 CREATE INDEX idx_knowledge_search_gin
     ON knowledge_search USING GIN (search_vector);
-
-CREATE INDEX idx_outbox_event_status_created
-    ON outbox_event (status, created_at);

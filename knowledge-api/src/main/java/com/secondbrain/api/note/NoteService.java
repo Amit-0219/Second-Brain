@@ -1,0 +1,134 @@
+package com.secondbrain.api.note;
+
+import com.secondbrain.api.note.dto.CreateNoteRequest;
+import com.secondbrain.api.note.dto.NoteWriteResponse;
+import com.secondbrain.api.note.dto.GetNoteResponse;
+import com.secondbrain.api.note.dto.NoteVersionSummary;
+import com.secondbrain.api.note.dto.UpdateNoteRequest;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+@Service
+public class NoteService {
+
+    private final NoteRepository notes;
+    private final IdempotencyRepository idempotency;
+
+    public NoteService(NoteRepository notes, IdempotencyRepository idempotency) {
+        this.notes = notes;
+        this.idempotency = idempotency;
+    }
+
+    public Optional<GetNoteResponse> getNote(UUID id) {
+        return notes.findLatest(id);
+    }
+
+    public List<NoteVersionSummary> listVersions(UUID id) {
+        var versions = notes.findVersions(id);
+        if (versions.isEmpty()) {
+            throw new NoteNotFound();
+        }
+        return versions;
+    }
+
+    public Optional<GetNoteResponse> getVersion(UUID id, int version) {
+        return notes.findVersion(id, version);
+    }
+
+    @Transactional
+    public WriteResult createNote(UUID key, CreateNoteRequest request) {
+        String hash = requestHash(request);
+        var note = new NoteWriteResponse(UUID.randomUUID(), request.title(), 1,
+                Instant.now().truncatedTo(ChronoUnit.MICROS));
+        var result = new WriteResult(201, note);
+
+        if (!idempotency.claim("CREATE_NOTE", key, hash, result)) {
+            return replay("CREATE_NOTE", key, hash);
+        }
+
+        notes.insertItem(note);
+        append(null, note, request.content(), note.createdAt());
+        return result;
+    }
+
+    @Transactional
+    public WriteResult updateNote(UUID id, UUID key, UpdateNoteRequest request) {
+        String hash = contentHash(id + ":" + request.expectedVersion() + ":"
+                + requestHash(new CreateNoteRequest(request.title(), request.content())));
+        var current = notes.findLatest(id).orElseThrow(NoteNotFound::new);
+        boolean changed = !current.title().equals(request.title()) || !current.content().equals(request.content());
+        int version = changed ? current.version() + 1 : current.version();
+        var note = new NoteWriteResponse(id, request.title(), version, current.createdAt());
+        var result = new WriteResult(200, note);
+
+        // A successful retry must replay even if later edits have advanced the version.
+        if (!idempotency.claim("UPDATE_NOTE", key, hash, result)) {
+            return replay("UPDATE_NOTE", key, hash);
+        }
+        if (request.expectedVersion() != current.version()) {
+            throw new VersionConflict();
+        }
+        if (changed) {
+            var before = new NoteWriteResponse(id, current.title(), current.version(), current.createdAt());
+            append(before, note, request.content(), Instant.now().truncatedTo(ChronoUnit.MICROS));
+        }
+        return result;
+    }
+
+    private WriteResult replay(String operation, UUID key, String hash) {
+        var previous = idempotency.find(operation, key);
+        if (!previous.requestHash().equals(hash)) {
+            throw new IdempotencyConflict();
+        }
+        return previous.result();
+    }
+
+    private void append(NoteWriteResponse before, NoteWriteResponse after, String content, Instant occurredAt) {
+        // Another writer may have committed the same version since our read.
+        if (!notes.appendVersion(after, content, contentHash(content), occurredAt)) {
+            throw new VersionConflict();
+        }
+        notes.audit(before, after, occurredAt);
+        notes.enqueue(before == null ? "NOTE_CREATED" : "NOTE_UPDATED", after, occurredAt);
+    }
+
+    static String requestHash(CreateNoteRequest request) {
+        // Prefix the title length so ("ab", "c") and ("a", "bc") are distinct.
+        byte[] title = request.title().getBytes(StandardCharsets.UTF_8);
+        var digest = sha256();
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(title.length).array());
+        digest.update(title);
+        return HexFormat.of().formatHex(digest.digest(request.content().getBytes(StandardCharsets.UTF_8)));
+    }
+
+    static String contentHash(String content) {
+        return HexFormat.of().formatHex(sha256().digest(content.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is unavailable", e);
+        }
+    }
+
+    public record WriteResult(int status, NoteWriteResponse body) {}
+
+    public static class NoteNotFound extends RuntimeException {}
+
+    public static class VersionConflict extends RuntimeException {}
+
+    public static class IdempotencyConflict extends RuntimeException {}
+}
