@@ -1,0 +1,13 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "SecondBrain",
+      "Group": "Servers",
+      "Host": "postgres",
+      "Port": 5432,
+      "MaintenanceDB": "secondbrain",
+      "Username": "secondbrain",
+      "SSLMode": "prefer"
+    }
+  }
+}

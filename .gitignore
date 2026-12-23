@@ -21,3 +21,6 @@ backups/
 
 # Docker volumes (never commit)
 data/
+
+# Local Compose credentials
+/docker/.env

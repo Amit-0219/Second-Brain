@@ -16,6 +16,21 @@ services:
       timeout: 5s
       retries: 5
 
+  pgadmin:
+    image: dpage/pgadmin4:9.20
+    profiles: ["pgadmin"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5050:80"
+    environment:
+      PGADMIN_DEFAULT_EMAIL: secondbrain@example.com
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-}
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+      - ./pgadmin-servers.json:/pgadmin4/servers.json:ro
+
   redpanda:
     image: redpandadata/redpanda:v23.3.3
     container_name: secondbrain-redpanda
@@ -40,4 +55,5 @@ services:
 
 volumes:
   pg_data:
+  pgadmin_data:
   redpanda_data:
