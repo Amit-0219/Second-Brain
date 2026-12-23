@@ -25,25 +25,25 @@ The root entity representing a piece of knowledge.
 | Column | Type | Constraints | Purpose |
 |---|---|---|---|
 | `id` | UUID | PK | Unique knowledge item identifier |
-| `type` | VARCHAR(20) | NOT NULL | Item type, e.g. NOTE, DOCUMENT, DECISION |
+| `type` | VARCHAR(20) | NOT NULL | Storage type: `NOTE`, `QUESTION_ANSWER`, `DOCUMENT` |
+| `classification` | VARCHAR(20) | Nullable | Meaning: `FACT`, `PREFERENCE`, `DECISION` |
 | `status` | VARCHAR(20) | NOT NULL | Lifecycle status |
 | `created_at` | TIMESTAMPTZ | NOT NULL | Time the knowledge item was created |
 | `created_by` | VARCHAR | | Creator/source identifier |
 
-`knowledge_item` contains information common to all knowledge types. Type-specific information is stored in separate tables and references `knowledge_item.id`.
+Type determines how version data is stored. Classification is optional and independent of type. For example, a note or a question can express a preference. Classification and free-form tags belong to the item. Changing either leaves the content hash and version history unchanged.
 
 ## 3. Versioned Content
 
 ### `knowledge_version`
 
-Stores the actual versioned content of a knowledge item.
+Identifies a version of a knowledge item. Its type-specific row stores the business data.
 
 | Column | Type | Constraints | Purpose |
 |---|---|---|---|
 | `id` | UUID | PK | Unique version identifier |
 | `knowledge_item_id` | UUID | FK, NOT NULL | Parent knowledge item |
-| `version_number` | INT | NOT NULL | Version sequence |
-| `content` | TEXT | NOT NULL | Content for this version |
+| `version_number` | INT | NOT NULL, > 0 | Version sequence |
 | `content_hash` | VARCHAR | NOT NULL | Hash used for content/change detection |
 | `created_at` | TIMESTAMPTZ | NOT NULL | Time this version was created |
 
@@ -69,71 +69,73 @@ knowledge_version
 
 `knowledge_item.created_at` represents creation of the overall item, while `knowledge_version.created_at` represents creation of a specific version.
 
-## 4. Note Version Metadata
+### Content hashes
 
-### `note_version_metadata`
+`content_hash` is a lowercase SHA-256 hex digest. Each text field uses a signed four-byte big-endian length followed by its UTF-8 bytes. Null has length -1 and an empty string has length 0. IDs, timestamps and version numbers are excluded.
 
-Each note version pairs its content with the title at the time of the edit. A change to either field creates a new version. An unchanged update creates no version, audit entry or outbox event.
+- Notes include title and content.
+- Questions include the question, answer, rationale and sorted option hashes. Each option hash covers name, advantages, disadvantages and rejection reason in that order. Reordering options leaves the hash unchanged. Repeated options retain their multiplicity.
+- Documents include the SHA-256 hex checksum of the original file bytes, filename and MIME type. Storage path and extracted text are excluded.
+
+Request hashes are separate and retain the original idempotency encoding.
+
+## 4. Notes
+
+### `note_version`
 
 | Column | Type | Constraints | Purpose |
 |---|---|---|---|
 | `knowledge_version_id` | UUID | PK, FK | Parent knowledge version |
-| `title` | VARCHAR | NOT NULL | Title for this version |
+| `title` | VARCHAR | NOT NULL | Title at the time of the edit |
+| `content` | TEXT | NOT NULL | Body at the time of the edit |
 
-The shared key permits at most one title per version. The API inserts both rows in the same transaction. V5 replaces `note_metadata` only when there are no existing notes or titles.
+A change to either field creates a new version. Unchanged updates produce no version, audit entry or outbox event.
 
 ## 5. Documents
 
-Documents have both descriptive metadata and extracted text.
-
-### `document_metadata`
+### `document_version`
 
 | Column | Type | Constraints | Purpose |
 |---|---|---|---|
-| `knowledge_item_id` | UUID | PK, FK | Parent knowledge item |
-| `filename` | VARCHAR | NOT NULL | Original/user-facing filename |
-| `mime_type` | VARCHAR | NOT NULL | MIME type of the document |
-| `storage_path` | VARCHAR | NOT NULL | System location of the stored file |
-
-`filename` is the user-facing document name, while `storage_path` is the system-facing storage location. They can change independently.
+| `knowledge_version_id` | UUID | PK, FK | Parent knowledge version |
+| `filename` | VARCHAR | NOT NULL | User-facing filename |
+| `mime_type` | VARCHAR | NOT NULL | File media type |
+| `storage_path` | VARCHAR | NOT NULL | Location of the original file |
 
 ### `document_text`
 
-Stores text extracted from a document.
+| Column | Type | Constraints | Purpose |
+|---|---|---|---|
+| `knowledge_version_id` | UUID | PK, FK | Parent document version |
+| `extracted_text` | TEXT | | Derived text for this file version |
+
+## 6. Questions and answers
+
+### `question_version`
 
 | Column | Type | Constraints | Purpose |
 |---|---|---|---|
-| `knowledge_item_id` | UUID | PK, FK | Parent knowledge item |
-| `extracted_text` | TEXT | | Text extracted from the document |
+| `knowledge_version_id` | UUID | PK, FK | Parent knowledge version |
+| `question` | TEXT | NOT NULL | Question being asked |
+| `answer` | TEXT | | Answer, if available |
+| `rationale` | TEXT | | Reasoning behind the choice |
 
-Extracted text is kept separate from metadata because it is content/derived content rather than descriptive metadata.
-
-## 6. Decisions
-
-### `decision_metadata`
-
-Stores the primary information about a decision.
+### `question_version_options`
 
 | Column | Type | Constraints | Purpose |
 |---|---|---|---|
-| `knowledge_item_id` | UUID | PK, FK | Parent knowledge item |
-| `problem_statement` | TEXT | NOT NULL | Problem being solved |
-| `chosen_option` | TEXT | NOT NULL | Selected option |
-| `rationale_text` | TEXT | | Reasoning behind the choice |
+| `id` | UUID | PK | Unique option row identifier |
+| `knowledge_version_id` | UUID | FK, NOT NULL | Parent question version |
+| `name` | TEXT | NOT NULL | Option considered |
+| `advantages` | TEXT | | Benefits |
+| `disadvantages` | TEXT | | Drawbacks |
+| `rejection_reason` | TEXT | | Why the option was rejected |
 
-The rationale is kept in `decision_metadata` rather than a separate table because it does not have an independent identity or lifecycle.
+Option names are unique within a version by `(knowledge_version_id, name)`. The same name can recur in other versions. If options are supplied, the application must validate that a non-null answer matches one of them.
 
-### `decision_options`
+Completion is derived per version. A null answer means `PENDING`, otherwise the question is `COMPLETED`. The item lifecycle status is independent.
 
-Stores the alternatives considered for a decision.
-
-| Column | Type | Constraints | Purpose |
-|---|---|---|---|
-| `id` | UUID | PK | Unique option identifier |
-| `knowledge_item_id` | UUID | FK, NOT NULL | Parent decision |
-| `option_text` | TEXT | NOT NULL | Alternative considered |
-
-One decision can have multiple options.
+V7 preserves V6 decision history by renaming the tables and columns. Existing `DECISION` items become `QUESTION_ANSWER` items classified as `DECISION`. Duplicate option names within a version must be resolved before V7 can succeed.
 
 ## 7. Tags
 
@@ -193,12 +195,12 @@ Stores the derived PostgreSQL full-text search representation.
 | `knowledge_item_id` | UUID | PK, FK | Parent knowledge item |
 | `search_vector` | TSVECTOR | NOT NULL | PostgreSQL full-text search representation |
 
-This is a derived representation, not the source of truth. Original content remains in `knowledge_version`.
+The search vector is derived from type-specific version data.
 
 Example flow:
 
 ```text
-knowledge_version.content
+note_version.title + note_version.content
           │
           ▼
    text processing
@@ -250,6 +252,7 @@ BEGIN TRANSACTION
 
 insert knowledge_item
 insert knowledge_version
+insert note_version
 insert outbox_event
 
 COMMIT
@@ -267,32 +270,9 @@ to efficiently locate pending events in creation order.
 
 ## 12. Referential Integrity
 
-Document and decision metadata reference the item. Note titles reference the version.
+Each version should have exactly one matching type-specific row. Each shared primary key enforces at most one row per version in its own table. The application must enforce presence, type and exclusivity across tables.
 
-In the following tables, `knowledge_item_id` is also the primary key. Each table permits zero or one row per item. Any requirement for metadata to exist or match the item type is a domain rule beyond these constraints.
-
-```text
-knowledge_item
-      │
-      ├── document_metadata
-      ├── document_text
-      ├── decision_metadata
-      ├── knowledge_attributes
-      └── knowledge_search
-```
-
-`decision_options` is one-to-many, so it has its own `id`:
-
-```text
-knowledge_item
-      │
-      └── decision_options
-             ├── option 1
-             ├── option 2
-             └── option 3
-```
-
-Child records use `ON DELETE CASCADE` where the child is owned by the knowledge item.
+Owned records use `ON DELETE CASCADE`. V6 moves V5 note bodies into `note_version` and recalculates the version hashes. It stops if legacy decision or document data, non-note versions or missing note titles require a separate backfill.
 
 ## 13. Indexes
 
@@ -327,11 +307,11 @@ Each branch represents a foreign key from the child table to its parent. The ran
 ```text
 knowledge_item
     ├── knowledge_version      (0..*)
-    │   └── note_version_metadata (0..1)
-    ├── document_metadata      (0..1)
-    ├── document_text          (0..1)
-    ├── decision_metadata      (0..1)
-    ├── decision_options       (0..*)
+    │   ├── note_version       (0..1)
+    │   ├── document_version   (0..1)
+    │   │   └── document_text  (0..1)
+    │   └── question_version   (0..1)
+    │       └── question_version_options (0..*)
     ├── knowledge_attributes   (0..1)
     ├── knowledge_search       (0..1)
     └── knowledge_tag          (0..*)
@@ -354,7 +334,7 @@ The schema follows these principles:
 
 1. **Stable identity** — `knowledge_item` represents the identity of a knowledge object.
 2. **Versioned content** — changes to content create new `knowledge_version` records.
-3. **Type-specific separation** — notes, documents, and decisions can have different structures without making the core table excessively wide.
+3. **Type-specific separation** — notes, documents, and questions can have different structures without making the core table excessively wide.
 4. **Flexible metadata** — JSONB provides room for attributes that do not justify dedicated columns.
 5. **Derived search data** — search indexes are separated from source content.
 6. **Auditability** — important changes can be represented in `audit_log`.
@@ -363,17 +343,17 @@ The schema follows these principles:
 9. **Explicit database behavior** — PostgreSQL features such as JSONB, GIN indexes, UUIDs, and full-text search are used intentionally.
 10. **AI-ready foundation** — the schema leaves room for future embeddings, semantic search, RAG, and local LLM processing without making AI concerns part of the core V1 model.
 
-## 16. Tables after V5
+## 16. Tables after V7
 
 Application tables:
 
 1. `knowledge_item`
 2. `knowledge_version`
-3. `note_version_metadata`
-4. `document_metadata`
+3. `note_version`
+4. `document_version`
 5. `document_text`
-6. `decision_metadata`
-7. `decision_options`
+6. `question_version`
+7. `question_version_options`
 8. `tag`
 9. `knowledge_tag`
 10. `knowledge_attributes`

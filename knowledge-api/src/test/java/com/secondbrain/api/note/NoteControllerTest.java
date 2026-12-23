@@ -1,5 +1,6 @@
 package com.secondbrain.api.note;
 
+import com.secondbrain.api.knowledge.hashing.ContentHashes;
 import com.secondbrain.api.note.dto.CreateNoteRequest;
 import com.secondbrain.api.note.dto.NoteWriteResponse;
 import com.secondbrain.api.note.dto.GetNoteResponse;
@@ -95,11 +96,11 @@ class NoteControllerTest {
         UUID versionId = UUID.randomUUID();
         jdbc.update("""
                 INSERT INTO knowledge_version
-                    (id, knowledge_item_id, version_number, content, content_hash, created_at)
-                VALUES (?, ?, 2, ?, ?, now() - interval '1 minute')
-                """, versionId, note.id(), "Updated", NoteService.contentHash("Updated"));
-        jdbc.update("INSERT INTO note_version_metadata (knowledge_version_id, title) VALUES (?, ?)",
-                versionId, note.title());
+                    (id, knowledge_item_id, version_number, content_hash, created_at)
+                VALUES (?, ?, 2, ?, now() - interval '1 minute')
+                """, versionId, note.id(), ContentHashes.note(note.title(), "Updated"));
+        jdbc.update("INSERT INTO note_version (knowledge_version_id, title, content) VALUES (?, ?, ?)",
+                versionId, note.title(), "Updated");
         assertEquals(new GetNoteResponse(note.id(), note.title(), "Updated", 2, note.createdAt()), read(note.id()));
     }
 
@@ -167,7 +168,7 @@ class NoteControllerTest {
         jdbc.queryForList("""
                 SELECT count(*) FROM knowledge_item UNION ALL
                 SELECT count(*) FROM knowledge_version UNION ALL
-                SELECT count(*) FROM note_version_metadata UNION ALL
+                SELECT count(*) FROM note_version UNION ALL
                 SELECT count(*) FROM audit_log UNION ALL
                 SELECT count(*) FROM outbox_event UNION ALL
                 SELECT count(*) FROM idempotency_record
@@ -186,20 +187,20 @@ class NoteControllerTest {
         assertEquals(1, jdbc.queryForObject("""
                 SELECT count(*) FROM knowledge_item i
                 JOIN knowledge_version v ON v.knowledge_item_id = i.id
-                JOIN note_version_metadata m ON m.knowledge_version_id = v.id
+                JOIN note_version m ON m.knowledge_version_id = v.id
                 JOIN audit_log a ON a.entity_id = i.id
                 JOIN outbox_event e ON e.payload->>'knowledgeItemId' = i.id::text
                 JOIN idempotency_record r ON r.response_body->>'id' = i.id::text
                 WHERE i.id = ? AND i.type = 'NOTE' AND i.status = 'ACTIVE'
                   AND m.title = ? AND v.version_number = 1 AND v.created_at = i.created_at
-                  AND v.content = 'Flyway tracks migrations.' AND v.content_hash = ?
+                  AND m.content = 'Flyway tracks migrations.' AND v.content_hash = ?
                   AND a.action = 'CREATE' AND a.after_state = r.response_body
                   AND r.idempotency_key = ? AND r.response_status = 201
                   AND e.status = 'PENDING' AND e.event_type = 'NOTE_CREATED'
                   AND e.payload = jsonb_build_object('eventId',e.id,'eventType',e.event_type,
                       'knowledgeItemId',i.id,'version',1,'occurredAt',r.response_body->>'createdAt')
                   AND i.created_at = (r.response_body->>'createdAt')::timestamptz
-                """, Integer.class, note.id(), note.title(), NoteService.contentHash("Flyway tracks migrations."), key));
+                """, Integer.class, note.id(), note.title(), ContentHashes.note(note.title(), "Flyway tracks migrations."), key));
     }
 
     @Test
@@ -298,8 +299,8 @@ class NoteControllerTest {
         assertEquals(new GetNoteResponse(note.id(), "Renamed", "New content", 3, note.createdAt()), read(note.id()));
         assertEquals(java.util.List.of("Learning Spring Boot:Flyway tracks migrations.",
                 "Renamed:Flyway tracks migrations.", "Renamed:New content"), jdbc.queryForList("""
-                SELECT m.title || ':' || v.content FROM knowledge_version v
-                JOIN note_version_metadata m ON m.knowledge_version_id = v.id
+                SELECT m.title || ':' || m.content FROM knowledge_version v
+                JOIN note_version m ON m.knowledge_version_id = v.id
                 WHERE v.knowledge_item_id = ? ORDER BY v.version_number
                 """, String.class, note.id()));
         assertEquals(2, jdbc.queryForObject("""
@@ -320,7 +321,7 @@ class NoteControllerTest {
         assertEquals(note, edit(note.id(), key, same));
         jdbc.queryForList("""
                 SELECT count(*) FROM knowledge_version UNION ALL
-                SELECT count(*) FROM note_version_metadata UNION ALL
+                SELECT count(*) FROM note_version UNION ALL
                 SELECT count(*) FROM audit_log UNION ALL
                 SELECT count(*) FROM outbox_event
                 """, Long.class).forEach(count -> assertEquals(1L, count.longValue()));

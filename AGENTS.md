@@ -69,6 +69,9 @@ versioning, and processing notes, documents, and decisions.
 ## Java conventions
 
 - Follow existing package structure, naming, and formatting.
+- Reuse established names for the same concept across modules. Use
+  `requestHash` for idempotency and `contentHash` for versioned content.
+  Use `request_hash` and `content_hash` in SQL.
 - Use Java 21-compatible code and explicit imports.
 - Prefer constructor injection and immutable dependencies.
 - Keep methods focused and transaction boundaries explicit.

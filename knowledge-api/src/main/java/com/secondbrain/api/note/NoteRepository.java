@@ -35,10 +35,10 @@ public class NoteRepository {
 
     public Optional<GetNoteResponse> findLatest(UUID id) {
         return jdbc.query("""
-                SELECT i.id, m.title, v.content, v.version_number, i.created_at
+                SELECT i.id, m.title, m.content, v.version_number, i.created_at
                 FROM knowledge_item i
                 JOIN knowledge_version v ON v.knowledge_item_id = i.id
-                JOIN note_version_metadata m ON m.knowledge_version_id = v.id
+                JOIN note_version m ON m.knowledge_version_id = v.id
                 WHERE i.id = ? AND i.type = 'NOTE'
                 ORDER BY v.version_number DESC
                 LIMIT 1
@@ -50,7 +50,7 @@ public class NoteRepository {
                 SELECT v.version_number, m.title, v.created_at
                 FROM knowledge_item i
                 JOIN knowledge_version v ON v.knowledge_item_id = i.id
-                JOIN note_version_metadata m ON m.knowledge_version_id = v.id
+                JOIN note_version m ON m.knowledge_version_id = v.id
                 WHERE i.id = ? AND i.type = 'NOTE'
                 ORDER BY v.version_number DESC
                 """, (rs, rowNum) -> new NoteVersionSummary(
@@ -62,10 +62,10 @@ public class NoteRepository {
 
     public Optional<GetNoteResponse> findVersion(UUID id, int version) {
         return jdbc.query("""
-                SELECT i.id, m.title, v.content, v.version_number, v.created_at
+                SELECT i.id, m.title, m.content, v.version_number, v.created_at
                 FROM knowledge_item i
                 JOIN knowledge_version v ON v.knowledge_item_id = i.id
-                JOIN note_version_metadata m ON m.knowledge_version_id = v.id
+                JOIN note_version m ON m.knowledge_version_id = v.id
                 WHERE i.id = ? AND i.type = 'NOTE' AND v.version_number = ?
                 """, NOTE_MAPPER, id, version).stream().findFirst();
     }
@@ -77,20 +77,20 @@ public class NoteRepository {
                 """, note.id(), Timestamp.from(note.createdAt()));
     }
 
-    public boolean appendVersion(NoteWriteResponse note, String content, String hash, Instant occurredAt) {
+    public boolean appendVersion(NoteWriteResponse note, String content, String contentHash, Instant occurredAt) {
         UUID versionId = UUID.randomUUID();
         int inserted = jdbc.update("""
                 INSERT INTO knowledge_version
-                    (id, knowledge_item_id, version_number, content, content_hash, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (id, knowledge_item_id, version_number, content_hash, created_at)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (knowledge_item_id, version_number) DO NOTHING
-                """, versionId, note.id(), note.version(), content, hash, Timestamp.from(occurredAt));
+                """, versionId, note.id(), note.version(), contentHash, Timestamp.from(occurredAt));
         if (inserted == 0) {
             return false;
         }
         jdbc.update("""
-                INSERT INTO note_version_metadata (knowledge_version_id, title) VALUES (?, ?)
-                """, versionId, note.title());
+                INSERT INTO note_version (knowledge_version_id, title, content) VALUES (?, ?, ?)
+                """, versionId, note.title(), content);
         return true;
     }
 

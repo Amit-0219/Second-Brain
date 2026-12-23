@@ -1,6 +1,5 @@
-package com.secondbrain.api.note;
+package com.secondbrain.api.knowledge;
 
-import com.secondbrain.api.note.dto.NoteWriteResponse;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import tools.jackson.databind.json.JsonMapper;
@@ -18,24 +17,26 @@ public class IdempotencyRepository {
         this.json = json;
     }
 
-    public boolean claim(String operation, UUID key, String hash, NoteService.WriteResult result) {
+    public boolean claim(String operation, UUID key, String requestHash, WriteResult<?> result) {
         return jdbc.update("""
                 INSERT INTO idempotency_record
                     (operation, idempotency_key, request_hash, response_status, response_body, created_at)
                 VALUES (?, ?, ?, ?, CAST(? AS jsonb), CURRENT_TIMESTAMP)
                 ON CONFLICT (operation, idempotency_key) DO NOTHING
-                """, operation, key, hash, result.status(), json.writeValueAsString(result.body())) == 1;
+                """, operation, key, requestHash, result.status(), json.writeValueAsString(result.body())) == 1;
     }
 
-    public StoredWrite find(String operation, UUID key) {
+    public <T> StoredWrite<T> find(String operation, UUID key, Class<T> bodyType) {
         return jdbc.queryForObject("""
                 SELECT request_hash, response_status, response_body
                 FROM idempotency_record
                 WHERE operation = ? AND idempotency_key = ?
-                """, (rs, row) -> new StoredWrite(rs.getString("request_hash"),
-                new NoteService.WriteResult(rs.getInt("response_status"),
-                        json.readValue(rs.getString("response_body"), NoteWriteResponse.class))), operation, key);
+                """, (rs, row) -> new StoredWrite<>(rs.getString("request_hash"),
+                new WriteResult<>(rs.getInt("response_status"),
+                        json.readValue(rs.getString("response_body"), bodyType))), operation, key);
     }
 
-    public record StoredWrite(String requestHash, NoteService.WriteResult result) {}
+    public record WriteResult<T>(int status, T body) {}
+
+    public record StoredWrite<T>(String requestHash, WriteResult<T> result) {}
 }
