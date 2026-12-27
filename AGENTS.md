@@ -6,7 +6,7 @@ SecondBrain is a local-first personal knowledge system for storing,
 versioning, and processing notes, documents, and decisions.
 
 - Java 21, Spring Boot, Maven multi-module project.
-- PostgreSQL 16, Spring JDBC, Flyway.
+- PostgreSQL 16, jOOQ, Flyway.
 - Kafka-compatible messaging with Redpanda for local development.
 - Docker Compose for local infrastructure.
 
@@ -31,7 +31,7 @@ versioning, and processing notes, documents, and decisions.
 - `indexer-worker` owns asynchronous processing, including indexing.
 - Keep asynchronous processing outside the API request path.
 - PostgreSQL is the source of truth. Search representations are derived.
-- Use Spring JDBC for persistence.
+- Use jOOQ for application persistence under Spring's transaction management.
 - Do not introduce new modules, architectural patterns, infrastructure,
   or persistence technologies without explicit approval.
 
@@ -75,7 +75,10 @@ versioning, and processing notes, documents, and decisions.
 - Use Java 21-compatible code and explicit imports.
 - Prefer constructor injection and immutable dependencies.
 - Keep methods focused and transaction boundaries explicit.
-- Use Spring JDBC with parameterized SQL for database access.
+- Bind query values. Use generated table and field references in jOOQ.
+- Regenerate jOOQ sources from Flyway migrations with
+  `mvn -pl knowledge-api generate-sources` (requires Docker).
+  Never edit generated sources directly.
 - Do not introduce unnecessary abstractions or dependencies.
 
 ## Testing and verification

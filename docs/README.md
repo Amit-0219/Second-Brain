@@ -9,6 +9,7 @@ SecondBrain is a local-first personal knowledge system designed to store, versio
 - PostgreSQL 16
 - Kafka-compatible broker (Redpanda)
 - Flyway (DB migrations)
+- jOOQ for database queries and Spring for transaction management
 - Docker (local infra)
 
 ---
@@ -49,6 +50,28 @@ SecondBrain is a local-first personal knowledge system designed to store, versio
 ---
 
 ## ⚙️ Local Setup
+
+### Build and generate jOOQ classes
+
+Start Docker, use JDK 21 and run these commands from the repository root.
+
+```bash
+# Generate Java sources for IntelliJ after checkout or a schema change
+mvn -pl knowledge-api generate-sources
+
+# Or generate, compile, test and package both modules in one build
+mvn clean verify
+```
+
+The API's Maven `generate-sources` phase runs `src/codegen/GenerateJooq.java`.
+It applies the Flyway migrations to a disposable PostgreSQL 16 container
+and generates Java classes for the tables used by the API. Docker is required
+even for compilation with tests skipped. The local Compose database stays untouched.
+
+Generated classes live under `knowledge-api/target/generated-sources/jooq`.
+Reload the Maven project in IntelliJ if the generated imports are unresolved.
+Change the schema through Flyway and extend the generator's table filter if
+the API needs another table. Generated files stay out of Git.
 
 ### Start infra
 

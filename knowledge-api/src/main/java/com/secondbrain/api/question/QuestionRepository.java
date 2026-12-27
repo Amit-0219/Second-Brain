@@ -3,15 +3,30 @@ package com.secondbrain.api.question;
 import com.secondbrain.api.knowledge.hashing.ContentHashes.QuestionOption;
 import com.secondbrain.api.question.dto.QuestionResponse;
 import com.secondbrain.api.question.dto.QuestionVersionSummary;
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.jooq.Condition;
+import org.jooq.DSLContext;
+import org.jooq.JSONB;
+import org.jooq.Table;
 import org.springframework.stereotype.Repository;
 import tools.jackson.databind.json.JsonMapper;
 
-import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+
+import static com.secondbrain.api.jooq.Tables.AUDIT_LOG;
+import static com.secondbrain.api.jooq.Tables.KNOWLEDGE_ITEM;
+import static com.secondbrain.api.jooq.Tables.KNOWLEDGE_VERSION;
+import static com.secondbrain.api.jooq.Tables.OUTBOX_EVENT;
+import static com.secondbrain.api.jooq.Tables.QUESTION_VERSION;
+import static com.secondbrain.api.jooq.Tables.QUESTION_VERSION_OPTIONS;
+import static org.jooq.Records.mapping;
+import static org.jooq.impl.DSL.noCondition;
+import static org.jooq.impl.DSL.when;
 
 @Repository
 public class QuestionRepository {
@@ -19,100 +34,126 @@ public class QuestionRepository {
     record Snapshot(UUID versionId, int version, String contentHash, Instant createdAt, Instant versionCreatedAt,
                     String question, String answer, String rationale) {}
 
-    private final JdbcTemplate jdbc;
+    private static final Table<?> QUESTION_HISTORY = KNOWLEDGE_ITEM
+            .join(KNOWLEDGE_VERSION).on(KNOWLEDGE_VERSION.KNOWLEDGE_ITEM_ID.eq(KNOWLEDGE_ITEM.ID))
+            .join(QUESTION_VERSION).on(QUESTION_VERSION.KNOWLEDGE_VERSION_ID.eq(KNOWLEDGE_VERSION.ID));
+
+    private final DSLContext dsl;
     private final JsonMapper json;
 
-    public QuestionRepository(JdbcTemplate jdbc, JsonMapper json) {
-        this.jdbc = jdbc;
+    public QuestionRepository(DSLContext dsl, JsonMapper json) {
+        this.dsl = dsl;
         this.json = json;
     }
 
+    private static Condition questionWithId(UUID id) {
+        return KNOWLEDGE_ITEM.ID.eq(id).and(KNOWLEDGE_ITEM.TYPE.eq("QUESTION_ANSWER"));
+    }
+
     public void insertItem(UUID id, Instant createdAt) {
-        jdbc.update("""
-                INSERT INTO knowledge_item (id, type, status, created_at)
-                VALUES (?, 'QUESTION_ANSWER', 'ACTIVE', ?)
-                """, id, Timestamp.from(createdAt));
+        dsl.insertInto(KNOWLEDGE_ITEM)
+                .set(KNOWLEDGE_ITEM.ID, id)
+                .set(KNOWLEDGE_ITEM.TYPE, "QUESTION_ANSWER")
+                .set(KNOWLEDGE_ITEM.STATUS, "ACTIVE")
+                .set(KNOWLEDGE_ITEM.CREATED_AT, createdAt.atOffset(ZoneOffset.UTC))
+                .execute();
     }
 
     public boolean lockItem(UUID id) {
-        return !jdbc.queryForList("""
-                SELECT id FROM knowledge_item WHERE id = ? AND type = 'QUESTION_ANSWER' FOR UPDATE
-                """, UUID.class, id).isEmpty();
+        return dsl.select(KNOWLEDGE_ITEM.ID)
+                .from(KNOWLEDGE_ITEM)
+                .where(questionWithId(id))
+                .forUpdate()
+                .fetchOptional().isPresent();
     }
 
     public Optional<Snapshot> find(UUID id, Integer version) {
-        return jdbc.query("""
-                SELECT v.id, v.version_number, v.content_hash, i.created_at, v.created_at AS version_created_at,
-                       q.question, q.answer, q.rationale
-                FROM knowledge_item i
-                JOIN knowledge_version v ON v.knowledge_item_id = i.id
-                JOIN question_version q ON q.knowledge_version_id = v.id
-                WHERE i.id = ? AND i.type = 'QUESTION_ANSWER'
-                  AND (CAST(? AS int) IS NULL OR v.version_number = ?)
-                ORDER BY v.version_number DESC LIMIT 1
-                """, (rs, row) -> new Snapshot(rs.getObject("id", UUID.class), rs.getInt("version_number"),
-                rs.getString("content_hash"), rs.getTimestamp("created_at").toInstant(),
-                rs.getTimestamp("version_created_at").toInstant(), rs.getString("question"),
-                rs.getString("answer"), rs.getString("rationale")), id, version, version).stream().findFirst();
+        return dsl.select(KNOWLEDGE_VERSION.ID, KNOWLEDGE_VERSION.VERSION_NUMBER, KNOWLEDGE_VERSION.CONTENT_HASH,
+                        KNOWLEDGE_ITEM.CREATED_AT.convertFrom(OffsetDateTime::toInstant),
+                        KNOWLEDGE_VERSION.CREATED_AT.convertFrom(OffsetDateTime::toInstant),
+                        QUESTION_VERSION.QUESTION, QUESTION_VERSION.ANSWER, QUESTION_VERSION.RATIONALE)
+                .from(QUESTION_HISTORY)
+                .where(questionWithId(id))
+                .and(version == null ? noCondition() : KNOWLEDGE_VERSION.VERSION_NUMBER.eq(version))
+                .orderBy(KNOWLEDGE_VERSION.VERSION_NUMBER.desc())
+                .limit(1)
+                .fetchOptional(mapping(Snapshot::new));
     }
 
     public List<QuestionOption> options(UUID versionId) {
-        return jdbc.query("""
-                SELECT name, advantages, disadvantages, rejection_reason FROM question_version_options
-                WHERE knowledge_version_id = ?
-                """, (rs, row) -> new QuestionOption(rs.getString("name"), rs.getString("advantages"),
-                rs.getString("disadvantages"), rs.getString("rejection_reason")), versionId)
-                .stream().sorted(java.util.Comparator.comparing(QuestionOption::optionText)).toList();
+        return dsl.select(QUESTION_VERSION_OPTIONS.NAME, QUESTION_VERSION_OPTIONS.ADVANTAGES,
+                        QUESTION_VERSION_OPTIONS.DISADVANTAGES, QUESTION_VERSION_OPTIONS.REJECTION_REASON)
+                .from(QUESTION_VERSION_OPTIONS)
+                .where(QUESTION_VERSION_OPTIONS.KNOWLEDGE_VERSION_ID.eq(versionId))
+                .fetch(mapping(QuestionOption::new))
+                .stream().sorted(Comparator.comparing(QuestionOption::optionText)).toList();
     }
 
     public List<QuestionVersionSummary> history(UUID id) {
-        return jdbc.query("""
-                SELECT v.version_number, q.question, q.answer IS NOT NULL AS answered, v.created_at
-                FROM knowledge_item i
-                JOIN knowledge_version v ON v.knowledge_item_id = i.id
-                JOIN question_version q ON q.knowledge_version_id = v.id
-                WHERE i.id = ? AND i.type = 'QUESTION_ANSWER'
-                ORDER BY v.version_number DESC
-                """, (rs, row) -> new QuestionVersionSummary(rs.getInt("version_number"), rs.getString("question"),
-                rs.getBoolean("answered") ? "COMPLETED" : "PENDING", rs.getTimestamp("created_at").toInstant()), id);
+        return dsl.select(KNOWLEDGE_VERSION.VERSION_NUMBER, QUESTION_VERSION.QUESTION,
+                        when(QUESTION_VERSION.ANSWER.isNotNull(), "COMPLETED").otherwise("PENDING"),
+                        KNOWLEDGE_VERSION.CREATED_AT.convertFrom(OffsetDateTime::toInstant))
+                .from(QUESTION_HISTORY)
+                .where(questionWithId(id))
+                .orderBy(KNOWLEDGE_VERSION.VERSION_NUMBER.desc())
+                .fetch(mapping(QuestionVersionSummary::new));
     }
 
     public boolean append(QuestionResponse question, String contentHash) {
         UUID versionId = UUID.randomUUID();
-        int count = jdbc.update("""
-                INSERT INTO knowledge_version (id, knowledge_item_id, version_number, content_hash, created_at)
-                VALUES (?, ?, ?, ?, ?) ON CONFLICT (knowledge_item_id, version_number) DO NOTHING
-                """, versionId, question.id(), question.version(), contentHash, Timestamp.from(question.versionCreatedAt()));
-        if (count == 0) {
+        int inserted = dsl.insertInto(KNOWLEDGE_VERSION)
+                .set(KNOWLEDGE_VERSION.ID, versionId)
+                .set(KNOWLEDGE_VERSION.KNOWLEDGE_ITEM_ID, question.id())
+                .set(KNOWLEDGE_VERSION.VERSION_NUMBER, question.version())
+                .set(KNOWLEDGE_VERSION.CONTENT_HASH, contentHash)
+                .set(KNOWLEDGE_VERSION.CREATED_AT, question.versionCreatedAt().atOffset(ZoneOffset.UTC))
+                .onConflict(KNOWLEDGE_VERSION.KNOWLEDGE_ITEM_ID, KNOWLEDGE_VERSION.VERSION_NUMBER)
+                .doNothing()
+                .execute();
+        if (inserted == 0) {
             return false;
         }
-        jdbc.update("""
-                INSERT INTO question_version (knowledge_version_id, question, answer, rationale)
-                VALUES (?, ?, ?, ?)
-                """, versionId, question.question(), question.answer(), question.rationale());
+        dsl.insertInto(QUESTION_VERSION)
+                .set(QUESTION_VERSION.KNOWLEDGE_VERSION_ID, versionId)
+                .set(QUESTION_VERSION.QUESTION, question.question())
+                .set(QUESTION_VERSION.ANSWER, question.answer())
+                .set(QUESTION_VERSION.RATIONALE, question.rationale())
+                .execute();
         for (var option : question.options()) {
-            jdbc.update("""
-                    INSERT INTO question_version_options
-                        (id, knowledge_version_id, name, advantages, disadvantages, rejection_reason)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """, UUID.randomUUID(), versionId, option.optionText(), option.advantages(),
-                    option.disadvantages(), option.rejectionReason());
+            dsl.insertInto(QUESTION_VERSION_OPTIONS)
+                    .set(QUESTION_VERSION_OPTIONS.ID, UUID.randomUUID())
+                    .set(QUESTION_VERSION_OPTIONS.KNOWLEDGE_VERSION_ID, versionId)
+                    .set(QUESTION_VERSION_OPTIONS.NAME, option.optionText())
+                    .set(QUESTION_VERSION_OPTIONS.ADVANTAGES, option.advantages())
+                    .set(QUESTION_VERSION_OPTIONS.DISADVANTAGES, option.disadvantages())
+                    .set(QUESTION_VERSION_OPTIONS.REJECTION_REASON, option.rejectionReason())
+                    .execute();
         }
         return true;
     }
 
     public void recordChange(QuestionResponse before, QuestionResponse after, String eventType, Instant now) {
-        jdbc.update("""
-                INSERT INTO audit_log (id, entity_type, entity_id, action, before_state, after_state, created_at)
-                VALUES (?, 'QUESTION_ANSWER', ?, ?, CAST(? AS jsonb), CAST(? AS jsonb), ?)
-                """, UUID.randomUUID(), after.id(), before == null ? "CREATE" : "UPDATE",
-                before == null ? null : json.writeValueAsString(before), json.writeValueAsString(after),
-                Timestamp.from(now));
+        dsl.insertInto(AUDIT_LOG)
+                .set(AUDIT_LOG.ID, UUID.randomUUID())
+                .set(AUDIT_LOG.ENTITY_TYPE, "QUESTION_ANSWER")
+                .set(AUDIT_LOG.ENTITY_ID, after.id())
+                .set(AUDIT_LOG.ACTION, before == null ? "CREATE" : "UPDATE")
+                .set(AUDIT_LOG.BEFORE_STATE, before == null ? null : jsonb(before))
+                .set(AUDIT_LOG.AFTER_STATE, jsonb(after))
+                .set(AUDIT_LOG.CREATED_AT, now.atOffset(ZoneOffset.UTC))
+                .execute();
         var event = new QuestionEvent(UUID.randomUUID(), eventType, after.id(), after.version(), now);
-        jdbc.update("""
-                INSERT INTO outbox_event (id, event_type, payload, status, created_at)
-                VALUES (?, ?, CAST(? AS jsonb), 'PENDING', ?)
-                """, event.eventId(), eventType, json.writeValueAsString(event), Timestamp.from(now));
+        dsl.insertInto(OUTBOX_EVENT)
+                .set(OUTBOX_EVENT.ID, event.eventId())
+                .set(OUTBOX_EVENT.EVENT_TYPE, eventType)
+                .set(OUTBOX_EVENT.PAYLOAD, jsonb(event))
+                .set(OUTBOX_EVENT.STATUS, "PENDING")
+                .set(OUTBOX_EVENT.CREATED_AT, now.atOffset(ZoneOffset.UTC))
+                .execute();
+    }
+
+    private JSONB jsonb(Object value) {
+        return JSONB.valueOf(json.writeValueAsString(value));
     }
 
     private record QuestionEvent(UUID eventId, String eventType, UUID knowledgeItemId, int version, Instant occurredAt) {}

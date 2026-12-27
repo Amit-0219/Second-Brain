@@ -1,114 +1,132 @@
 package com.secondbrain.api.note;
 
-import com.secondbrain.api.note.dto.NoteWriteResponse;
 import com.secondbrain.api.note.dto.GetNoteResponse;
 import com.secondbrain.api.note.dto.NoteVersionSummary;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.RowMapper;
+import com.secondbrain.api.note.dto.NoteWriteResponse;
+import org.jooq.Condition;
+import org.jooq.DSLContext;
+import org.jooq.JSONB;
+import org.jooq.Table;
 import org.springframework.stereotype.Repository;
 import tools.jackson.databind.json.JsonMapper;
 
-import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
+import static com.secondbrain.api.jooq.Tables.AUDIT_LOG;
+import static com.secondbrain.api.jooq.Tables.KNOWLEDGE_ITEM;
+import static com.secondbrain.api.jooq.Tables.KNOWLEDGE_VERSION;
+import static com.secondbrain.api.jooq.Tables.NOTE_VERSION;
+import static com.secondbrain.api.jooq.Tables.OUTBOX_EVENT;
+import static org.jooq.Records.mapping;
+
 @Repository
 public class NoteRepository {
 
-    private static final RowMapper<GetNoteResponse> NOTE_MAPPER = (rs, rowNum) -> new GetNoteResponse(
-            rs.getObject("id", UUID.class),
-            rs.getString("title"),
-            rs.getString("content"),
-            rs.getInt("version_number"),
-            rs.getTimestamp("created_at").toInstant()
-    );
+    private static final Table<?> NOTE_HISTORY = KNOWLEDGE_ITEM
+            .join(KNOWLEDGE_VERSION).on(KNOWLEDGE_VERSION.KNOWLEDGE_ITEM_ID.eq(KNOWLEDGE_ITEM.ID))
+            .join(NOTE_VERSION).on(NOTE_VERSION.KNOWLEDGE_VERSION_ID.eq(KNOWLEDGE_VERSION.ID));
 
-    private final JdbcTemplate jdbc;
+    private final DSLContext dsl;
     private final JsonMapper json;
 
-    public NoteRepository(JdbcTemplate jdbc, JsonMapper json) {
-        this.jdbc = jdbc;
+    public NoteRepository(DSLContext dsl, JsonMapper json) {
+        this.dsl = dsl;
         this.json = json;
     }
 
+    private static Condition noteWithId(UUID id) {
+        return KNOWLEDGE_ITEM.ID.eq(id).and(KNOWLEDGE_ITEM.TYPE.eq("NOTE"));
+    }
+
     public Optional<GetNoteResponse> findLatest(UUID id) {
-        return jdbc.query("""
-                SELECT i.id, m.title, m.content, v.version_number, i.created_at
-                FROM knowledge_item i
-                JOIN knowledge_version v ON v.knowledge_item_id = i.id
-                JOIN note_version m ON m.knowledge_version_id = v.id
-                WHERE i.id = ? AND i.type = 'NOTE'
-                ORDER BY v.version_number DESC
-                LIMIT 1
-                """, NOTE_MAPPER, id).stream().findFirst();
+        return dsl.select(KNOWLEDGE_ITEM.ID, NOTE_VERSION.TITLE, NOTE_VERSION.CONTENT,
+                        KNOWLEDGE_VERSION.VERSION_NUMBER, KNOWLEDGE_ITEM.CREATED_AT.convertFrom(OffsetDateTime::toInstant))
+                .from(NOTE_HISTORY)
+                .where(noteWithId(id))
+                .orderBy(KNOWLEDGE_VERSION.VERSION_NUMBER.desc())
+                .limit(1)
+                .fetchOptional(mapping(GetNoteResponse::new));
     }
 
     public List<NoteVersionSummary> findVersions(UUID id) {
-        return jdbc.query("""
-                SELECT v.version_number, m.title, v.created_at
-                FROM knowledge_item i
-                JOIN knowledge_version v ON v.knowledge_item_id = i.id
-                JOIN note_version m ON m.knowledge_version_id = v.id
-                WHERE i.id = ? AND i.type = 'NOTE'
-                ORDER BY v.version_number DESC
-                """, (rs, rowNum) -> new NoteVersionSummary(
-                        rs.getInt("version_number"),
-                        rs.getString("title"),
-                        rs.getTimestamp("created_at").toInstant()
-                ), id);
+        return dsl.select(KNOWLEDGE_VERSION.VERSION_NUMBER, NOTE_VERSION.TITLE,
+                        KNOWLEDGE_VERSION.CREATED_AT.convertFrom(OffsetDateTime::toInstant))
+                .from(NOTE_HISTORY)
+                .where(noteWithId(id))
+                .orderBy(KNOWLEDGE_VERSION.VERSION_NUMBER.desc())
+                .fetch(mapping(NoteVersionSummary::new));
     }
 
     public Optional<GetNoteResponse> findVersion(UUID id, int version) {
-        return jdbc.query("""
-                SELECT i.id, m.title, m.content, v.version_number, v.created_at
-                FROM knowledge_item i
-                JOIN knowledge_version v ON v.knowledge_item_id = i.id
-                JOIN note_version m ON m.knowledge_version_id = v.id
-                WHERE i.id = ? AND i.type = 'NOTE' AND v.version_number = ?
-                """, NOTE_MAPPER, id, version).stream().findFirst();
+        return dsl.select(KNOWLEDGE_ITEM.ID, NOTE_VERSION.TITLE, NOTE_VERSION.CONTENT,
+                        KNOWLEDGE_VERSION.VERSION_NUMBER, KNOWLEDGE_VERSION.CREATED_AT.convertFrom(OffsetDateTime::toInstant))
+                .from(NOTE_HISTORY)
+                .where(noteWithId(id))
+                .and(KNOWLEDGE_VERSION.VERSION_NUMBER.eq(version))
+                .fetchOptional(mapping(GetNoteResponse::new));
     }
 
     public void insertItem(NoteWriteResponse note) {
-        jdbc.update("""
-                INSERT INTO knowledge_item (id, type, status, created_at)
-                VALUES (?, 'NOTE', 'ACTIVE', ?)
-                """, note.id(), Timestamp.from(note.createdAt()));
+        dsl.insertInto(KNOWLEDGE_ITEM)
+                .set(KNOWLEDGE_ITEM.ID, note.id())
+                .set(KNOWLEDGE_ITEM.TYPE, "NOTE")
+                .set(KNOWLEDGE_ITEM.STATUS, "ACTIVE")
+                .set(KNOWLEDGE_ITEM.CREATED_AT, note.createdAt().atOffset(ZoneOffset.UTC))
+                .execute();
     }
 
     public boolean appendVersion(NoteWriteResponse note, String content, String contentHash, Instant occurredAt) {
         UUID versionId = UUID.randomUUID();
-        int inserted = jdbc.update("""
-                INSERT INTO knowledge_version
-                    (id, knowledge_item_id, version_number, content_hash, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT (knowledge_item_id, version_number) DO NOTHING
-                """, versionId, note.id(), note.version(), contentHash, Timestamp.from(occurredAt));
+        int inserted = dsl.insertInto(KNOWLEDGE_VERSION)
+                .set(KNOWLEDGE_VERSION.ID, versionId)
+                .set(KNOWLEDGE_VERSION.KNOWLEDGE_ITEM_ID, note.id())
+                .set(KNOWLEDGE_VERSION.VERSION_NUMBER, note.version())
+                .set(KNOWLEDGE_VERSION.CONTENT_HASH, contentHash)
+                .set(KNOWLEDGE_VERSION.CREATED_AT, occurredAt.atOffset(ZoneOffset.UTC))
+                .onConflict(KNOWLEDGE_VERSION.KNOWLEDGE_ITEM_ID, KNOWLEDGE_VERSION.VERSION_NUMBER)
+                .doNothing()
+                .execute();
         if (inserted == 0) {
             return false;
         }
-        jdbc.update("""
-                INSERT INTO note_version (knowledge_version_id, title, content) VALUES (?, ?, ?)
-                """, versionId, note.title(), content);
+        dsl.insertInto(NOTE_VERSION)
+                .set(NOTE_VERSION.KNOWLEDGE_VERSION_ID, versionId)
+                .set(NOTE_VERSION.TITLE, note.title())
+                .set(NOTE_VERSION.CONTENT, content)
+                .execute();
         return true;
     }
 
     public void audit(NoteWriteResponse before, NoteWriteResponse after, Instant occurredAt) {
-        jdbc.update("""
-                INSERT INTO audit_log (id, entity_type, entity_id, action, before_state, after_state, created_at)
-                VALUES (?, 'NOTE', ?, ?, CAST(? AS jsonb), CAST(? AS jsonb), ?)
-                """, UUID.randomUUID(), after.id(), before == null ? "CREATE" : "UPDATE",
-                before == null ? null : json.writeValueAsString(before),
-                json.writeValueAsString(after), Timestamp.from(occurredAt));
+        dsl.insertInto(AUDIT_LOG)
+                .set(AUDIT_LOG.ID, UUID.randomUUID())
+                .set(AUDIT_LOG.ENTITY_TYPE, "NOTE")
+                .set(AUDIT_LOG.ENTITY_ID, after.id())
+                .set(AUDIT_LOG.ACTION, before == null ? "CREATE" : "UPDATE")
+                .set(AUDIT_LOG.BEFORE_STATE, before == null ? null : jsonb(before))
+                .set(AUDIT_LOG.AFTER_STATE, jsonb(after))
+                .set(AUDIT_LOG.CREATED_AT, occurredAt.atOffset(ZoneOffset.UTC))
+                .execute();
     }
 
     public void enqueue(String eventType, NoteWriteResponse note, Instant occurredAt) {
         var event = new NoteEvent(UUID.randomUUID(), eventType, note.id(), note.version(), occurredAt);
-        jdbc.update("""
-                INSERT INTO outbox_event (id, event_type, payload, status, created_at)
-                VALUES (?, ?, CAST(? AS jsonb), 'PENDING', ?)
-                """, event.eventId(), event.eventType(), json.writeValueAsString(event), Timestamp.from(occurredAt));
+        dsl.insertInto(OUTBOX_EVENT)
+                .set(OUTBOX_EVENT.ID, event.eventId())
+                .set(OUTBOX_EVENT.EVENT_TYPE, event.eventType())
+                .set(OUTBOX_EVENT.PAYLOAD, jsonb(event))
+                .set(OUTBOX_EVENT.STATUS, "PENDING")
+                .set(OUTBOX_EVENT.CREATED_AT, occurredAt.atOffset(ZoneOffset.UTC))
+                .execute();
+    }
+
+    private JSONB jsonb(Object value) {
+        return JSONB.valueOf(json.writeValueAsString(value));
     }
 
     private record NoteEvent(UUID eventId, String eventType, UUID knowledgeItemId, int version, Instant occurredAt) {}

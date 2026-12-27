@@ -1,39 +1,49 @@
 package com.secondbrain.api.knowledge;
 
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.jooq.DSLContext;
+import org.jooq.JSONB;
 import org.springframework.stereotype.Repository;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.util.UUID;
 
+import static com.secondbrain.api.jooq.Tables.IDEMPOTENCY_RECORD;
+import static org.jooq.impl.DSL.currentOffsetDateTime;
+
 @Repository
 public class IdempotencyRepository {
 
-    private final JdbcTemplate jdbc;
+    private final DSLContext dsl;
     private final JsonMapper json;
 
-    public IdempotencyRepository(JdbcTemplate jdbc, JsonMapper json) {
-        this.jdbc = jdbc;
+    public IdempotencyRepository(DSLContext dsl, JsonMapper json) {
+        this.dsl = dsl;
         this.json = json;
     }
 
     public boolean claim(String operation, UUID key, String requestHash, WriteResult<?> result) {
-        return jdbc.update("""
-                INSERT INTO idempotency_record
-                    (operation, idempotency_key, request_hash, response_status, response_body, created_at)
-                VALUES (?, ?, ?, ?, CAST(? AS jsonb), CURRENT_TIMESTAMP)
-                ON CONFLICT (operation, idempotency_key) DO NOTHING
-                """, operation, key, requestHash, result.status(), json.writeValueAsString(result.body())) == 1;
+        return dsl.insertInto(IDEMPOTENCY_RECORD)
+                .set(IDEMPOTENCY_RECORD.OPERATION, operation)
+                .set(IDEMPOTENCY_RECORD.IDEMPOTENCY_KEY, key)
+                .set(IDEMPOTENCY_RECORD.REQUEST_HASH, requestHash)
+                .set(IDEMPOTENCY_RECORD.RESPONSE_STATUS, result.status())
+                .set(IDEMPOTENCY_RECORD.RESPONSE_BODY, JSONB.valueOf(json.writeValueAsString(result.body())))
+                .set(IDEMPOTENCY_RECORD.CREATED_AT, currentOffsetDateTime())
+                .onConflict(IDEMPOTENCY_RECORD.OPERATION, IDEMPOTENCY_RECORD.IDEMPOTENCY_KEY)
+                .doNothing()
+                .execute() == 1;
     }
 
     public <T> StoredWrite<T> find(String operation, UUID key, Class<T> bodyType) {
-        return jdbc.queryForObject("""
-                SELECT request_hash, response_status, response_body
-                FROM idempotency_record
-                WHERE operation = ? AND idempotency_key = ?
-                """, (rs, row) -> new StoredWrite<>(rs.getString("request_hash"),
-                new WriteResult<>(rs.getInt("response_status"),
-                        json.readValue(rs.getString("response_body"), bodyType))), operation, key);
+        var row = dsl.select(IDEMPOTENCY_RECORD.REQUEST_HASH, IDEMPOTENCY_RECORD.RESPONSE_STATUS,
+                        IDEMPOTENCY_RECORD.RESPONSE_BODY)
+                .from(IDEMPOTENCY_RECORD)
+                .where(IDEMPOTENCY_RECORD.OPERATION.eq(operation))
+                .and(IDEMPOTENCY_RECORD.IDEMPOTENCY_KEY.eq(key))
+                .fetchSingle();
+        T body = json.readValue(row.get(IDEMPOTENCY_RECORD.RESPONSE_BODY).data(), bodyType);
+        return new StoredWrite<>(row.get(IDEMPOTENCY_RECORD.REQUEST_HASH),
+                new WriteResult<>(row.get(IDEMPOTENCY_RECORD.RESPONSE_STATUS), body));
     }
 
     public record WriteResult<T>(int status, T body) {}

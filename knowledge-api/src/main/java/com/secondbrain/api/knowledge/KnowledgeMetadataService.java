@@ -1,12 +1,17 @@
 package com.secondbrain.api.knowledge;
 
-import org.springframework.jdbc.core.JdbcTemplate;
+import org.jooq.DSLContext;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.UUID;
+
+import static com.secondbrain.api.jooq.Tables.KNOWLEDGE_ITEM;
+import static com.secondbrain.api.jooq.Tables.KNOWLEDGE_TAG;
+import static com.secondbrain.api.jooq.Tables.TAG;
+import static org.jooq.impl.DSL.val;
 
 @Service
 public class KnowledgeMetadataService {
@@ -19,32 +24,45 @@ public class KnowledgeMetadataService {
         }
     }
 
-    private final JdbcTemplate jdbc;
+    private final DSLContext dsl;
 
-    public KnowledgeMetadataService(JdbcTemplate jdbc) {
-        this.jdbc = jdbc;
+    public KnowledgeMetadataService(DSLContext dsl) {
+        this.dsl = dsl;
     }
 
     public Metadata read(UUID id) {
-        var classification = jdbc.queryForObject(
-                "SELECT classification FROM knowledge_item WHERE id = ?", String.class, id);
-        var tags = jdbc.queryForList("""
-                SELECT t.name FROM tag t JOIN knowledge_tag k ON k.tag_id = t.id
-                WHERE k.knowledge_item_id = ?
-                """, String.class, id);
+        var classification = dsl.select(KNOWLEDGE_ITEM.CLASSIFICATION)
+                .from(KNOWLEDGE_ITEM)
+                .where(KNOWLEDGE_ITEM.ID.eq(id))
+                .fetchSingle().value1();
+        var tags = dsl.select(TAG.NAME)
+                .from(TAG)
+                .join(KNOWLEDGE_TAG).on(KNOWLEDGE_TAG.TAG_ID.eq(TAG.ID))
+                .where(KNOWLEDGE_TAG.KNOWLEDGE_ITEM_ID.eq(id))
+                .fetch(TAG.NAME);
         return new Metadata(classification == null ? null : Classification.valueOf(classification), tags);
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
     public void save(UUID id, Metadata metadata) {
-        jdbc.update("UPDATE knowledge_item SET classification = ? WHERE id = ?",
-                metadata.classification() == null ? null : metadata.classification().name(), id);
-        jdbc.update("DELETE FROM knowledge_tag WHERE knowledge_item_id = ?", id);
+        dsl.update(KNOWLEDGE_ITEM)
+                .set(KNOWLEDGE_ITEM.CLASSIFICATION,
+                        metadata.classification() == null ? null : metadata.classification().name())
+                .where(KNOWLEDGE_ITEM.ID.eq(id))
+                .execute();
+        dsl.deleteFrom(KNOWLEDGE_TAG)
+                .where(KNOWLEDGE_TAG.KNOWLEDGE_ITEM_ID.eq(id))
+                .execute();
         for (String tag : metadata.tags()) {
-            jdbc.update("INSERT INTO tag (id, name) VALUES (?, ?) ON CONFLICT (name) DO NOTHING",
-                    UUID.randomUUID(), tag);
-            jdbc.update("INSERT INTO knowledge_tag (knowledge_item_id, tag_id) SELECT ?, id FROM tag WHERE name = ?",
-                    id, tag);
+            dsl.insertInto(TAG)
+                    .set(TAG.ID, UUID.randomUUID())
+                    .set(TAG.NAME, tag)
+                    .onConflict(TAG.NAME)
+                    .doNothing()
+                    .execute();
+            dsl.insertInto(KNOWLEDGE_TAG, KNOWLEDGE_TAG.KNOWLEDGE_ITEM_ID, KNOWLEDGE_TAG.TAG_ID)
+                    .select(dsl.select(val(id), TAG.ID).from(TAG).where(TAG.NAME.eq(tag)))
+                    .execute();
         }
     }
 }
