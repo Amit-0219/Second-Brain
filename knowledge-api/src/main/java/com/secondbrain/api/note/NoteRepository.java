@@ -1,6 +1,5 @@
 package com.secondbrain.api.note;
 
-import com.secondbrain.api.note.dto.GetNoteResponse;
 import com.secondbrain.api.note.dto.NoteVersionSummary;
 import com.secondbrain.api.note.dto.NoteWriteResponse;
 import org.jooq.Condition;
@@ -43,14 +42,24 @@ public class NoteRepository {
         return KNOWLEDGE_ITEM.ID.eq(id).and(KNOWLEDGE_ITEM.TYPE.eq("NOTE"));
     }
 
-    public Optional<GetNoteResponse> findLatest(UUID id) {
+    record Snapshot(UUID id, String title, String content, int version, Instant createdAt) {}
+
+    public boolean lockItem(UUID id) {
+        return dsl.select(KNOWLEDGE_ITEM.ID)
+                .from(KNOWLEDGE_ITEM)
+                .where(noteWithId(id))
+                .forUpdate()
+                .fetchOptional().isPresent();
+    }
+
+    public Optional<Snapshot> findLatest(UUID id) {
         return dsl.select(KNOWLEDGE_ITEM.ID, NOTE_VERSION.TITLE, NOTE_VERSION.CONTENT,
                         KNOWLEDGE_VERSION.VERSION_NUMBER, KNOWLEDGE_ITEM.CREATED_AT.convertFrom(OffsetDateTime::toInstant))
                 .from(NOTE_HISTORY)
                 .where(noteWithId(id))
                 .orderBy(KNOWLEDGE_VERSION.VERSION_NUMBER.desc())
                 .limit(1)
-                .fetchOptional(mapping(GetNoteResponse::new));
+                .fetchOptional(mapping(Snapshot::new));
     }
 
     public List<NoteVersionSummary> findVersions(UUID id) {
@@ -62,13 +71,13 @@ public class NoteRepository {
                 .fetch(mapping(NoteVersionSummary::new));
     }
 
-    public Optional<GetNoteResponse> findVersion(UUID id, int version) {
+    public Optional<Snapshot> findVersion(UUID id, int version) {
         return dsl.select(KNOWLEDGE_ITEM.ID, NOTE_VERSION.TITLE, NOTE_VERSION.CONTENT,
                         KNOWLEDGE_VERSION.VERSION_NUMBER, KNOWLEDGE_VERSION.CREATED_AT.convertFrom(OffsetDateTime::toInstant))
                 .from(NOTE_HISTORY)
                 .where(noteWithId(id))
                 .and(KNOWLEDGE_VERSION.VERSION_NUMBER.eq(version))
-                .fetchOptional(mapping(GetNoteResponse::new));
+                .fetchOptional(mapping(Snapshot::new));
     }
 
     public void insertItem(NoteWriteResponse note) {

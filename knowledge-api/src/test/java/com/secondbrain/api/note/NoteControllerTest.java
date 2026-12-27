@@ -1,6 +1,7 @@
 package com.secondbrain.api.note;
 
 import com.secondbrain.api.knowledge.hashing.ContentHashes;
+import com.secondbrain.api.knowledge.KnowledgeMetadataService.Classification;
 import com.secondbrain.api.note.dto.CreateNoteRequest;
 import com.secondbrain.api.note.dto.NoteWriteResponse;
 import com.secondbrain.api.note.dto.GetNoteResponse;
@@ -23,6 +24,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.context.WebApplicationContext;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -63,7 +65,7 @@ class NoteControllerTest {
         assertEquals("jdbc:tc:postgresql:16:///notes_test", context.getEnvironment().getProperty("spring.datasource.url"));
         mvc = MockMvcBuilders.webAppContextSetup(context).build();
         jdbc.execute("""
-                TRUNCATE idempotency_record, knowledge_item, audit_log, outbox_event CASCADE
+                TRUNCATE idempotency_record, tag, knowledge_item, audit_log, outbox_event CASCADE
                 """);
     }
 
@@ -375,5 +377,108 @@ class NoteControllerTest {
             jdbc.execute("ALTER TABLE outbox_event DROP CONSTRAINT test_failure");
         }
         assertEquals(2, edit(note.id(), key, request).version());
+    }
+
+    @Test
+    void normalizesMetadataForRetriesAndRejectsDifferentMetadata() throws Exception {
+        String body = """
+                {"title":"A","content":"B","classification":"PREFERENCE","tags":["pizza","food","food"]}
+                """;
+        var note = create(key, body);
+        assertEquals(List.of("food", "pizza"), note.tags());
+        assertEquals(Classification.PREFERENCE, read(note.id()).classification());
+        assertEquals(note, create(key, body.replace("\"pizza\",\"food\",\"food\"", "\"food\",\"pizza\"")));
+        submit(key, body.replace("PREFERENCE", "FACT")).andExpect(status().isConflict());
+        submit(key, body.replace("pizza", "pasta")).andExpect(status().isConflict());
+        assertEquals(note, edit(note.id(), key, new UpdateNoteRequest("A", "B", 1,
+                Classification.PREFERENCE, List.of("pizza", "food"))));
+        assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM outbox_event", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class));
+    }
+
+    @Test
+    void metadataChangesAreAuditedAndHistoricalReadsUseCurrentMetadata() throws Exception {
+        var note = create(key, BODY);
+        var change = new UpdateNoteRequest(note.title(), "Flyway tracks migrations.", 1,
+                Classification.FACT, List.of("db"));
+        var edited = edit(note.id(), key, change);
+        assertEquals(1, edited.version());
+        assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM knowledge_version", Integer.class));
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT count(*) FROM audit_log WHERE action = 'UPDATE'
+                AND before_state->'tags' = '[]'::jsonb AND after_state->>'classification' = 'FACT'
+                AND after_state->'tags' = '["db"]'::jsonb
+                """, Integer.class));
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT count(*) FROM outbox_event WHERE event_type = 'KNOWLEDGE_METADATA_UPDATED'
+                AND status = 'PENDING' AND payload->>'version' = '1'
+                AND NOT (jsonb_exists(payload, 'tags') OR jsonb_exists(payload, 'classification'))
+                """, Integer.class));
+        update(note.id(), key, new UpdateNoteRequest(note.title(), change.content(), 1))
+                .andExpect(status().isConflict());
+        var both = new UpdateNoteRequest("Edited", "New", 1, Classification.DECISION, List.of("choice"));
+        assertEquals(2, edit(note.id(), UUID.randomUUID(), both).version());
+        assertEquals(edited, edit(note.id(), key, change));
+        var historical = readVersion(note.id(), 1);
+        assertEquals(note.title(), historical.title());
+        assertEquals(Classification.DECISION, historical.classification());
+        assertEquals(List.of("choice"), historical.tags());
+        mvc.perform(put("/notes/{id}", note.id()).header("Idempotency-Key", UUID.randomUUID().toString())
+                .contentType(APPLICATION_JSON).content("""
+                        {"title":"Edited","content":"New","expectedVersion":2}
+                        """)).andExpect(status().isOk());
+        assertEquals(new GetNoteResponse(note.id(), "Edited", "New", 2, note.createdAt()), read(note.id()));
+        assertEquals(4, jdbc.queryForObject("SELECT count(*) FROM outbox_event", Integer.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"\"tags\":[\" \"]", "\"tags\":[null]", "\"classification\":\"UNKNOWN\""})
+    void invalidMetadataDoesNotClaimKey(String field) throws Exception {
+        submit(key, "{\"title\":\"A\",\"content\":\"B\"," + field + "}").andExpect(status().isBadRequest());
+        assertRowCounts(0);
+    }
+
+    @Test
+    void concurrentMetadataEditsReplaceTheWholeSet() throws Exception {
+        var note = create(key, BODY);
+        var first = new UpdateNoteRequest(note.title(), "Flyway tracks migrations.", 1,
+                Classification.FACT, List.of("a", "b"));
+        var second = new UpdateNoteRequest(note.title(), first.content(), 1,
+                Classification.PREFERENCE, List.of("c", "d"));
+        var start = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var a = pool.submit(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return edit(note.id(), UUID.randomUUID(), first);
+            });
+            var b = pool.submit(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return edit(note.id(), UUID.randomUUID(), second);
+            });
+            assertEquals(1, a.get(15, TimeUnit.SECONDS).version());
+            assertEquals(1, b.get(15, TimeUnit.SECONDS).version());
+        }
+        var saved = read(note.id());
+        assertTrue((saved.classification() == first.classification() && saved.tags().equals(first.tags()))
+                || (saved.classification() == second.classification() && saved.tags().equals(second.tags())));
+        assertEquals(3, jdbc.queryForObject("SELECT count(*) FROM audit_log", Integer.class));
+    }
+
+    @Test
+    void metadataRollsBackWithFailedEventAndCanBeRetried() throws Exception {
+        var note = create(key, BODY);
+        var request = new UpdateNoteRequest(note.title(), "Flyway tracks migrations.", 1,
+                Classification.FACT, List.of("sql"));
+        jdbc.execute("ALTER TABLE outbox_event ADD CONSTRAINT test_failure CHECK (event_type = 'NOTE_CREATED')");
+        try {
+            assertThrows(DataIntegrityViolationException.class, () -> service.updateNote(note.id(), key, request));
+            assertRowCounts(1);
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM tag", Integer.class));
+            assertEquals(new GetNoteResponse(note.id(), note.title(), request.content(), 1, note.createdAt()),
+                    read(note.id()));
+        } finally {
+            jdbc.execute("ALTER TABLE outbox_event DROP CONSTRAINT test_failure");
+        }
+        assertEquals(List.of("sql"), edit(note.id(), key, request).tags());
     }
 }

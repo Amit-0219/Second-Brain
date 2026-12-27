@@ -77,7 +77,7 @@ knowledge_version
 - Questions include the question, answer, rationale and sorted option hashes. Each option hash covers name, advantages, disadvantages and rejection reason in that order. Reordering options leaves the hash unchanged. Repeated options retain their multiplicity.
 - Documents include the SHA-256 hex checksum of the original file bytes, filename and MIME type. Storage path and extracted text are excluded.
 
-Request hashes are separate and retain the original idempotency encoding.
+Request hashes are separate. Notes with no classification or tags retain the original idempotency encoding. With metadata, the request hash also covers classification and the sorted, deduplicated tags.
 
 ## 4. Notes
 
@@ -89,7 +89,24 @@ Request hashes are separate and retain the original idempotency encoding.
 | `title` | VARCHAR | NOT NULL | Title at the time of the edit |
 | `content` | TEXT | NOT NULL | Body at the time of the edit |
 
-A change to either field creates a new version. Unchanged updates produce no version, audit entry or outbox event.
+A change to either field creates a new version. Changing only classification or tags preserves the version and records an audit entry and a `KNOWLEDGE_METADATA_UPDATED` event. Unchanged updates produce no version, audit entry or outbox event.
+
+### Note metadata
+
+`POST /notes` and `PUT /notes/{id}` accept optional item metadata. For example, to create a note, send a fresh UUID in the `Idempotency-Key` header and this JSON body.
+
+```json
+{
+  "title": "Pizza",
+  "content": "I prefer thin crust wheat pizza.",
+  "classification": "PREFERENCE",
+  "tags": ["food", "pizza"]
+}
+```
+
+For PUT, include the latest `expectedVersion` and send the full note. Omitting classification or sending null clears it. Omitting tags, sending null or sending an empty array clears the tags. Each tag must be non-blank. Exact duplicates and tag order are ignored.
+
+Latest and historical note reads return current item metadata. Concurrent updates lock the item during the transaction. If two metadata-only updates use the same current version, the last successful PUT determines the metadata. A matching retry returns its original write response.
 
 ## 5. Documents
 

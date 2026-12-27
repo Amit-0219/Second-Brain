@@ -33,7 +33,7 @@ public final class Sha256 {
     }
 
     // Frame each field separately. Null (-1) and empty (0) have distinct encodings.
-    static void field(MessageDigest digest, String value) {
+    public static void field(MessageDigest digest, String value) {
         byte[] bytes = value == null ? null : value.getBytes(StandardCharsets.UTF_8);
         digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes == null ? -1 : bytes.length).array());
         if (bytes != null) {
